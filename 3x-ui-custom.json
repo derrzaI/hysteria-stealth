@@ -1,0 +1,39 @@
+{
+  "protocol": "hysteria-stealth",
+  "settings": {
+    "port": 443,
+    "listen": "0.0.0.0",
+    "protocol": "udp",
+    "certificate": "/etc/ssl/cert.pem",
+    "key": "/etc/ssl/key.pem",
+    "obfs": {
+      "type": "padding",
+      "padding": {
+        "firstPackets": 8,
+        "maxPadding": 255
+      }
+    },
+    "silent_mode": true,
+    "auth": {
+      "type": "password",
+      "password": ""
+    },
+    "fallback": {
+      "type": "tcp",
+      "enabled": true
+    }
+  },
+  "streamSettings": {
+    "network": "raw",
+    "security": "tls",
+    "tlsSettings": {
+      "serverName": "",
+      "certificates": [
+        {
+          "certificateFile": "/etc/ssl/cert.pem",
+          "keyFile": "/etc/ssl/key.pem"
+        }
+      ]
+    }
+  }
+}

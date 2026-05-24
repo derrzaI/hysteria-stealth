@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"errors"
 	"net"
 	"net/http"
@@ -19,8 +20,8 @@ import (
 )
 
 const (
-	closeErrCodeOK            = 0x100 // HTTP3 ErrCodeNoError
-	closeErrCodeProtocolError = 0x101 // HTTP3 ErrCodeGeneralProtocolError
+	closeErrCodeOK            = 0x100
+	closeErrCodeProtocolError = 0x101
 )
 
 type Client interface {
@@ -37,7 +38,7 @@ type HyUDPConn interface {
 
 type HandshakeInfo struct {
 	UDPEnabled bool
-	Tx         uint64 // 0 if using BBR
+	Tx         uint64
 	ServerAddr net.Addr
 }
 
@@ -45,9 +46,7 @@ func NewClient(config *Config) (Client, *HandshakeInfo, error) {
 	if err := config.verifyAndFill(); err != nil {
 		return nil, nil, err
 	}
-	c := &clientImpl{
-		config: config,
-	}
+	c := &clientImpl{config: config}
 	info, err := c.connect()
 	if err != nil {
 		return nil, nil, err
@@ -56,21 +55,16 @@ func NewClient(config *Config) (Client, *HandshakeInfo, error) {
 }
 
 type clientImpl struct {
-	config *Config
-
+	config  *Config
 	pktConn net.PacketConn
 	tr      *quic.Transport
 	conn    *quic.Conn
-
-	udpSM *udpSessionManager
+	tcpConn net.Conn
+	udpSM   *udpSessionManager
+	useTCP  bool
 }
 
 func (c *clientImpl) connect() (*HandshakeInfo, error) {
-	pktConn, err := c.config.ConnFactory.New(c.config.ServerAddr)
-	if err != nil {
-		return nil, err
-	}
-	// Convert config to TLS config & QUIC config
 	tlsConfig := &tls.Config{
 		ServerName:            c.config.TLSConfig.ServerName,
 		InsecureSkipVerify:    c.config.TLSConfig.InsecureSkipVerify,
@@ -78,6 +72,24 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 		RootCAs:               c.config.TLSConfig.RootCAs,
 		GetClientCertificate:  c.config.TLSConfig.GetClientCertificate,
 	}
+
+	pktConn, err := c.config.ConnFactory.New(c.config.ServerAddr)
+	if err != nil {
+		// TCP fallback with padding
+		tcpConn, padded, tcpErr := dialTCPPadded(c.config.ServerAddr.String(), tlsConfig)
+		if tcpErr != nil {
+			return nil, coreErrs.ConnectError{Err: fmt.Errorf("QUIC and TCP both failed: %w, %w", err, tcpErr)}
+		}
+		c.tcpConn = tcpConn
+		c.useTCP = true
+		c.pktConn = &tcpPacketConnAdapter{conn: padded}
+		return &HandshakeInfo{
+			UDPEnabled: false,
+			Tx:         0,
+			ServerAddr: c.config.ServerAddr,
+		}, nil
+	}
+
 	quicConfig := &quic.Config{
 		InitialStreamReceiveWindow:     c.config.QUICConfig.InitialStreamReceiveWindow,
 		MaxStreamReceiveWindow:         c.config.QUICConfig.MaxStreamReceiveWindow,
@@ -91,8 +103,8 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 		OmitMaxDatagramFrameSize:       true,
 		DisablePathManager:             true,
 	}
+
 	tr := &quic.Transport{Conn: pktConn}
-	// Prepare RoundTripper
 	var conn *quic.Conn
 	rt := &http3.Transport{
 		TLSClientConfig: tlsConfig,
@@ -106,14 +118,10 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 			return qc, nil
 		},
 	}
-	// Send auth HTTP request
+
 	req := &http.Request{
 		Method: http.MethodPost,
-		URL: &url.URL{
-			Scheme: "https",
-			Host:   protocol.URLHost,
-			Path:   protocol.URLPath,
-		},
+		URL:    &url.URL{Scheme: "https", Host: protocol.URLHost, Path: protocol.URLPath},
 		Header: make(http.Header),
 	}
 	protocol.AuthRequestToHeader(req.Header, protocol.AuthRequest{
@@ -135,24 +143,19 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 		_ = pktConn.Close()
 		return nil, coreErrs.AuthError{StatusCode: resp.StatusCode}
 	}
-	// Auth OK
+
 	authResp := protocol.AuthResponseFromHeader(resp.Header)
 	var actualTx uint64
 	if authResp.RxAuto {
-		// Server asks client to use bandwidth detection,
-		// ignore local bandwidth config and use the configured congestion controller.
 		congestion.UseConfigured(conn, c.config.CongestionConfig.Type, c.config.CongestionConfig.BBRProfile)
 	} else {
-		// actualTx = min(serverRx, clientTx)
 		actualTx = authResp.Rx
 		if actualTx == 0 || actualTx > c.config.BandwidthConfig.MaxTx {
-			// Server doesn't have a limit, or our clientTx is smaller than serverRx
 			actualTx = c.config.BandwidthConfig.MaxTx
 		}
 		if actualTx > 0 {
 			congestion.UseBrutal(conn, actualTx)
 		} else {
-			// We don't know our own bandwidth either, use the configured congestion controller.
 			congestion.UseConfigured(conn, c.config.CongestionConfig.Type, c.config.CongestionConfig.BBRProfile)
 		}
 	}
@@ -171,8 +174,10 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 	}, nil
 }
 
-// openStream wraps the stream with QStream, which handles Close() properly
 func (c *clientImpl) openStream() (*utils.QStream, error) {
+	if c.useTCP {
+		return nil, fmt.Errorf("streams not supported in TCP fallback mode")
+	}
 	stream, err := c.conn.OpenStream()
 	if err != nil {
 		return nil, err
@@ -181,20 +186,33 @@ func (c *clientImpl) openStream() (*utils.QStream, error) {
 }
 
 func (c *clientImpl) TCP(addr string) (net.Conn, error) {
+	if c.useTCP {
+		tcpConn, _, err := dialTCPPadded(c.config.ServerAddr.String(), &tls.Config{
+			ServerName:            c.config.TLSConfig.ServerName,
+			InsecureSkipVerify:    c.config.TLSConfig.InsecureSkipVerify,
+			VerifyPeerCertificate: c.config.TLSConfig.VerifyPeerCertificate,
+			RootCAs:               c.config.TLSConfig.RootCAs,
+			GetClientCertificate:  c.config.TLSConfig.GetClientCertificate,
+		})
+		if err != nil {
+			return nil, coreErrs.DialError{Message: err.Error()}
+		}
+		if err := protocol.WriteTCPRequest(tcpConn, addr); err != nil {
+			tcpConn.Close()
+			return nil, coreErrs.DialError{Message: err.Error()}
+		}
+		return tcpConn, nil
+	}
+
 	stream, err := c.openStream()
 	if err != nil {
 		return nil, wrapIfConnectionClosed(err)
 	}
-	// Send request
-	err = protocol.WriteTCPRequest(stream, addr)
-	if err != nil {
+	if err = protocol.WriteTCPRequest(stream, addr); err != nil {
 		_ = stream.Close()
 		return nil, wrapIfConnectionClosed(err)
 	}
 	if c.config.FastOpen {
-		// Don't wait for the response when fast open is enabled.
-		// Return the connection immediately, defer the response handling
-		// to the first Read() call.
 		return &tcpConn{
 			Orig:             stream,
 			PseudoLocalAddr:  c.conn.LocalAddr(),
@@ -202,7 +220,6 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 			Established:      false,
 		}, nil
 	}
-	// Read response
 	ok, msg, err := protocol.ReadTCPResponse(stream)
 	if err != nil {
 		_ = stream.Close()
@@ -221,6 +238,9 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 }
 
 func (c *clientImpl) UDP() (HyUDPConn, error) {
+	if c.useTCP {
+		return nil, coreErrs.DialError{Message: "UDP not available in TCP fallback mode"}
+	}
 	if c.udpSM == nil {
 		return nil, coreErrs.DialError{Message: "UDP not enabled"}
 	}
@@ -228,20 +248,20 @@ func (c *clientImpl) UDP() (HyUDPConn, error) {
 }
 
 func (c *clientImpl) Close() error {
+	if c.useTCP {
+		if c.tcpConn != nil {
+			return c.tcpConn.Close()
+		}
+		return nil
+	}
 	_ = c.conn.CloseWithError(closeErrCodeOK, "")
 	_ = c.tr.Close()
 	_ = c.pktConn.Close()
 	return nil
 }
 
-var nonPermanentErrors = []error{
-	quic.StreamLimitReachedError{},
-}
+var nonPermanentErrors = []error{quic.StreamLimitReachedError{}}
 
-// wrapIfConnectionClosed checks if the error returned by quic-go
-// is recoverable (listed in nonPermanentErrors) or permanent.
-// Recoverable errors are returned as-is,
-// permanent ones are wrapped as ClosedError.
 func wrapIfConnectionClosed(err error) error {
 	for _, e := range nonPermanentErrors {
 		if errors.Is(err, e) {
@@ -258,9 +278,8 @@ type tcpConn struct {
 	Established      bool
 }
 
-func (c *tcpConn) Read(b []byte) (n int, err error) {
+func (c *tcpConn) Read(b []byte) (int, error) {
 	if !c.Established {
-		// Read response
 		ok, msg, err := protocol.ReadTCPResponse(c.Orig)
 		if err != nil {
 			return 0, err
@@ -272,60 +291,46 @@ func (c *tcpConn) Read(b []byte) (n int, err error) {
 	}
 	return c.Orig.Read(b)
 }
+func (c *tcpConn) Write(b []byte) (int, error)              { return c.Orig.Write(b) }
+func (c *tcpConn) Close() error                              { return c.Orig.Close() }
+func (c *tcpConn) LocalAddr() net.Addr                       { return c.PseudoLocalAddr }
+func (c *tcpConn) RemoteAddr() net.Addr                      { return c.PseudoRemoteAddr }
+func (c *tcpConn) SetDeadline(t time.Time) error             { return c.Orig.SetDeadline(t) }
+func (c *tcpConn) SetReadDeadline(t time.Time) error         { return c.Orig.SetReadDeadline(t) }
+func (c *tcpConn) SetWriteDeadline(t time.Time) error        { return c.Orig.SetWriteDeadline(t) }
 
-func (c *tcpConn) Write(b []byte) (n int, err error) {
-	return c.Orig.Write(b)
-}
-
-func (c *tcpConn) Close() error {
-	return c.Orig.Close()
-}
-
-func (c *tcpConn) LocalAddr() net.Addr {
-	return c.PseudoLocalAddr
-}
-
-func (c *tcpConn) RemoteAddr() net.Addr {
-	return c.PseudoRemoteAddr
-}
-
-func (c *tcpConn) SetDeadline(t time.Time) error {
-	return c.Orig.SetDeadline(t)
-}
-
-func (c *tcpConn) SetReadDeadline(t time.Time) error {
-	return c.Orig.SetReadDeadline(t)
-}
-
-func (c *tcpConn) SetWriteDeadline(t time.Time) error {
-	return c.Orig.SetWriteDeadline(t)
-}
-
-type udpIOImpl struct {
-	Conn *quic.Conn
-}
+type udpIOImpl struct{ Conn *quic.Conn }
 
 func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
 	for {
 		msg, err := io.Conn.ReceiveDatagram(context.Background())
 		if err != nil {
-			// Connection error, this will stop the session manager
 			return nil, err
 		}
 		udpMsg, err := protocol.ParseUDPMessage(msg)
 		if err != nil {
-			// Invalid message, this is fine - just wait for the next
 			continue
 		}
 		return udpMsg, nil
 	}
 }
-
 func (io *udpIOImpl) SendMessage(buf []byte, msg *protocol.UDPMessage) error {
 	msgN := msg.Serialize(buf)
 	if msgN < 0 {
-		// Message larger than buffer, silent drop
 		return nil
 	}
 	return io.Conn.SendDatagram(buf[:msgN])
 }
+
+type tcpPacketConnAdapter struct{ conn net.Conn }
+
+func (a *tcpPacketConnAdapter) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, err := a.conn.Read(p)
+	return n, a.conn.RemoteAddr(), err
+}
+func (a *tcpPacketConnAdapter) WriteTo(p []byte, _ net.Addr) (int, error) { return a.conn.Write(p) }
+func (a *tcpPacketConnAdapter) Close() error                            { return a.conn.Close() }
+func (a *tcpPacketConnAdapter) LocalAddr() net.Addr                     { return a.conn.LocalAddr() }
+func (a *tcpPacketConnAdapter) SetDeadline(t time.Time) error           { return a.conn.SetDeadline(t) }
+func (a *tcpPacketConnAdapter) SetReadDeadline(t time.Time) error       { return a.conn.SetReadDeadline(t) }
+func (a *tcpPacketConnAdapter) SetWriteDeadline(t time.Time) error      { return a.conn.SetWriteDeadline(t) }

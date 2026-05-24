@@ -94,6 +94,17 @@ type ConnFactory interface {
 	New(net.Addr) (net.PacketConn, error)
 }
 
+// TCPConnFactory creates a TCP connection for fallback mode
+type TCPConnFactory interface {
+    New(addr net.Addr) (net.Conn, error)
+}
+
+type tcpConnFactory struct{}
+
+func (f *tcpConnFactory) New(addr net.Addr) (net.Conn, error) {
+    return net.Dial("tcp", addr.String())
+}
+
 type udpConnFactory struct{}
 
 func (f *udpConnFactory) New(addr net.Addr) (net.PacketConn, error) {
